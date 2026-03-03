@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import os from 'node:os'
 import net from 'node:net'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
@@ -9,6 +10,8 @@ import { getAllGatewaySessions, getAgentLiveStatuses } from '@/lib/sessions'
 import { requireRole } from '@/lib/auth'
 import { MODEL_CATALOG } from '@/lib/models'
 import { logger } from '@/lib/logger'
+
+const IS_MACOS = os.platform() === 'darwin'
 
 export async function GET(request: NextRequest) {
   const auth = requireRole(request, 'viewer')
@@ -194,29 +197,53 @@ async function getSystemStatus(workspaceId: number) {
   }
 
   try {
-    // System uptime
-    const { stdout: uptimeOutput } = await runCommand('uptime', ['-s'], {
-      timeoutMs: 3000
-    })
-    const bootTime = new Date(uptimeOutput.trim())
-    status.uptime = Date.now() - bootTime.getTime()
+    // System uptime — platform-aware
+    if (IS_MACOS) {
+      const { stdout } = await runCommand('sysctl', ['-n', 'kern.boottime'], {
+        timeoutMs: 3000
+      })
+      // Format: "{ sec = 1772435197, usec = 379606 } Mon Mar  2 ..."
+      const secMatch = stdout.match(/sec\s*=\s*(\d+)/)
+      if (secMatch) {
+        status.uptime = Date.now() - parseInt(secMatch[1]) * 1000
+      }
+    } else {
+      const { stdout } = await runCommand('uptime', ['-s'], {
+        timeoutMs: 3000
+      })
+      const bootTime = new Date(stdout.trim())
+      status.uptime = Date.now() - bootTime.getTime()
+    }
   } catch (error) {
     logger.error({ err: error }, 'Error getting uptime')
   }
 
   try {
-    // Memory info
-    const { stdout: memOutput } = await runCommand('free', ['-m'], {
-      timeoutMs: 3000
-    })
-    const memLines = memOutput.split('\n')
-    const memLine = memLines.find(line => line.startsWith('Mem:'))
-    if (memLine) {
-      const parts = memLine.split(/\s+/)
+    // Memory info — platform-aware
+    if (IS_MACOS) {
+      const PAGE_SIZE = os.totalmem() > 0 ? 16384 : 4096 // macOS ARM = 16K pages
+      const totalBytes = os.totalmem()
+      const freeBytes = os.freemem()
+      const totalMB = Math.round(totalBytes / (1024 * 1024))
+      const availMB = Math.round(freeBytes / (1024 * 1024))
       status.memory = {
-        total: parseInt(parts[1]) || 0,
-        used: parseInt(parts[2]) || 0,
-        available: parseInt(parts[6]) || 0
+        total: totalMB,
+        used: totalMB - availMB,
+        available: availMB
+      }
+    } else {
+      const { stdout: memOutput } = await runCommand('free', ['-m'], {
+        timeoutMs: 3000
+      })
+      const memLines = memOutput.split('\n')
+      const memLine = memLines.find(line => line.startsWith('Mem:'))
+      if (memLine) {
+        const parts = memLine.split(/\s+/)
+        status.memory = {
+          total: parseInt(parts[1]) || 0,
+          used: parseInt(parts[2]) || 0,
+          available: parseInt(parts[6]) || 0
+        }
       }
     }
   } catch (error) {
@@ -315,6 +342,14 @@ async function getGatewayStatus() {
     connections: 0
   }
 
+  // Check if the gateway port is reachable (works for both local and tunnelled gateways)
+  try {
+    gatewayStatus.port_listening = await isPortOpen(config.gatewayHost, config.gatewayPort)
+  } catch (error) {
+    logger.error({ err: error }, 'Error checking port')
+  }
+
+  // Look for a local gateway process (only meaningful when MC runs on the same host)
   try {
     const { stdout } = await runCommand('ps', ['-A', '-o', 'pid,comm,args'], {
       timeoutMs: 3000
@@ -328,13 +363,13 @@ async function getGatewayStatus() {
       gatewayStatus.pid = parts[0]
     }
   } catch (error) {
-    // Gateway not running
+    // ps failed or no match
   }
 
-  try {
-    gatewayStatus.port_listening = await isPortOpen(config.gatewayHost, config.gatewayPort)
-  } catch (error) {
-    logger.error({ err: error }, 'Error checking port')
+  // If no local process found but port is reachable, the gateway is remote (e.g. via SSH tunnel)
+  if (!gatewayStatus.running && gatewayStatus.port_listening) {
+    gatewayStatus.running = true
+    gatewayStatus.pid = 'remote'
   }
 
   try {
@@ -413,15 +448,18 @@ async function performHealthCheck() {
     })
   }
 
-  // Check disk space
+  // Check disk space — platform-aware (macOS df doesn't support --output)
   try {
-    const { stdout } = await runCommand('df', ['/', '--output=pcent'], {
+    const { stdout } = await runCommand('df', ['-h', '/'], {
       timeoutMs: 3000
     })
-    const lines = stdout.trim().split('\n')
-    const last = lines[lines.length - 1] || ''
-    const usagePercent = parseInt(last.replace('%', '').trim() || '0')
-    
+    const lastLine = stdout.trim().split('\n').pop() || ''
+    const parts = lastLine.split(/\s+/)
+    // macOS: "Filesystem Size Used Avail Capacity ..."  (Capacity is at index 4)
+    // Linux:  "Filesystem Size Used Avail Use% ..."     (Use% is at index 4)
+    const capacityField = parts.find(p => p.endsWith('%')) || '0%'
+    const usagePercent = parseInt(capacityField.replace('%', '').trim() || '0')
+
     health.checks.push({
       name: 'Disk Space',
       status: usagePercent < 90 ? 'healthy' : usagePercent < 95 ? 'warning' : 'critical',
@@ -435,15 +473,11 @@ async function performHealthCheck() {
     })
   }
 
-  // Check memory usage
+  // Check memory usage — platform-aware
   try {
-    const { stdout } = await runCommand('free', ['-m'], { timeoutMs: 3000 })
-    const lines = stdout.split('\n')
-    const memLine = lines.find((line) => line.startsWith('Mem:'))
-    const parts = (memLine || '').split(/\s+/)
-    const total = parseInt(parts[1] || '0')
-    const available = parseInt(parts[6] || '0')
-    const usagePercent = Math.round(((total - available) / total) * 100)
+    const totalBytes = os.totalmem()
+    const freeBytes = os.freemem()
+    const usagePercent = Math.round(((totalBytes - freeBytes) / totalBytes) * 100)
 
     health.checks.push({
       name: 'Memory Usage',
